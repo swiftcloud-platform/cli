@@ -42,10 +42,9 @@ change under it; the deprecated module is stable and its multipart behaviour
 is what the plan asks for. Revisit when transfermanager reaches v1.
 */
 
-// MultipartThreshold is the size above which an upload is split into parts.
-const MultipartThreshold = 64 << 20 // 64 MiB
-
-// PartSize is the size of each multipart part.
+// PartSize is the size of each multipart part, and so also the size above
+// which an upload is split: the transfer manager sends anything that fits in
+// one part as a single PutObject and everything larger as a multipart upload.
 const PartSize = 16 << 20 // 16 MiB
 
 // Concurrency is how many parts move at once.
@@ -353,9 +352,32 @@ func (c *Client) Copy(ctx context.Context, src, dst URI) error {
 	_, err := c.api.CopyObject(ctx, &s3.CopyObjectInput{
 		Bucket:     aws.String(dst.Bucket),
 		Key:        aws.String(dst.Key),
-		CopySource: aws.String(src.Bucket + "/" + src.Key),
+		CopySource: aws.String(copySource(src.Bucket, src.Key)),
 	})
 	return classify(err)
+}
+
+// copySource renders the x-amz-copy-source header for a bucket and key.
+//
+// The SDK sends this header exactly as given, and the protocol requires it
+// URL-encoded: the storage layer decodes it before looking the key up. Sent
+// raw, a key holding "%41" names the object "A", one holding "+" names one
+// with a space, and `mv` would then copy the wrong object — or nothing — and
+// delete the right one. Each segment is encoded on its own so the "/" between
+// them stays a separator.
+func copySource(bucket, key string) string {
+	segs := strings.Split(key, "/")
+	for i, s := range segs {
+		segs[i] = escapeSegment(s)
+	}
+	return escapeSegment(bucket) + "/" + strings.Join(segs, "/")
+}
+
+// escapeSegment percent-encodes everything outside the unreserved set.
+// url.PathEscape is not enough: it leaves "+" alone, and servers that decode
+// the header as a query string read that as a space.
+func escapeSegment(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
 
 // Delete removes one object.

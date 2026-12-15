@@ -23,6 +23,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/mod/semver"
 
+	"cloud/internal/output"
 	"cloud/internal/version"
 )
 
@@ -108,7 +109,8 @@ If the CLI came from Homebrew, this reports the command to use instead rather
 than overwriting files a package manager owns.`,
 	Example: `  cloud update
   cloud update --check          # say what is available, change nothing
-  cloud update --yes            # no confirmation, for automation`,
+  cloud update --yes            # no confirmation, for automation
+  cloud update --check -o json  # the same report, for a script`,
 	Args: cobra.NoArgs,
 	// No credential needed, and it must work on a machine that has never
 	// signed in — but the config still resolves, for --output.
@@ -142,12 +144,21 @@ than overwriting files a package manager owns.`,
 		latest := strings.TrimPrefix(latestV, "v")
 		currentV, isRelease := version.Release(current)
 
-		if printer.Format != "table" {
-			return printer.Print(map[string]string{
+		// report is the machine-readable result, printed once, wherever the
+		// command comes to rest without an error. -o json used to print this
+		// and return before doing anything, so `cloud update -o json --yes`
+		// reported two versions, replaced nothing and exited 0. The output
+		// format now changes how the result is shown and nothing else.
+		report := func(updated bool) error {
+			if printer.Format == output.Table {
+				return nil
+			}
+			return printer.Print(map[string]any{
 				"current":   current,
 				"latest":    latest,
 				"url":       downloadPage,
 				"installed": self,
+				"updated":   updated,
 			})
 		}
 
@@ -155,18 +166,18 @@ than overwriting files a package manager owns.`,
 			switch c := semver.Compare(latestV, currentV); {
 			case c == 0:
 				fmt.Fprintf(errOut, "cloud %s is the latest release.\n", current)
-				return nil
+				return report(false)
 			case c < 0:
 				// Never a downgrade, whatever the latest release says.
 				fmt.Fprintf(errOut, "cloud %s is newer than the latest release (%s); nothing to do.\n", current, latest)
-				return nil
+				return report(false)
 			}
 			fmt.Fprintf(errOut, "cloud %s is available (you have %s)\n%s\n", latest, current, downloadPage)
 		} else {
 			fmt.Fprintf(errOut, "The latest release is cloud %s (this is a local build, %q)\n%s\n", latest, current, downloadPage)
 		}
 		if updateCheckOnly {
-			return nil
+			return report(false)
 		}
 
 		// A package manager's files are not ours to replace.
@@ -197,7 +208,7 @@ than overwriting files a package manager owns.`,
 			return err
 		}
 		fmt.Fprintf(errOut, "Updated to cloud %s at %s\n", latest, self)
-		return nil
+		return report(true)
 	},
 }
 
@@ -490,8 +501,10 @@ func confirmUpdate(cmd *cobra.Command, latest string) error {
 		return &UsageError{errors.New("refusing to replace the binary without confirmation; pass --yes in scripts")}
 	}
 	fmt.Fprintf(cmd.ErrOrStderr(), "Replace this binary with cloud %s? Type yes to confirm: ", latest)
-	var answer string
-	_, _ = fmt.Fscanln(in, &answer)
+	answer, err := readLine(cmd.Context(), in)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(strings.ToLower(answer)) != "yes" {
 		return &UsageError{errors.New("nothing was changed")}
 	}

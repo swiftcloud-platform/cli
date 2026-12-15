@@ -305,34 +305,79 @@ func TestVMSshKeyList_Table(t *testing.T) {
 	}
 }
 
-func TestVMSshKeyAdd_Table(t *testing.T) {
-	vmSetup(t, "owner-token")
-	_, stderr, err := runWithStderr(t, "vm", "ssh-key", "add", "web", "ssh-ed25519 AAAA...", "--label", "test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A key added after first boot is recorded, not installed; the platform
-	// says so in `notice`, and the user must see that sentence.
-	if !strings.Contains(stderr, vmSSHKeyNotice) {
-		t.Errorf("the platform's notice should be printed:\n%s", stderr)
-	}
-	if !strings.Contains(stderr, "Recorded key key1") {
-		t.Errorf("should say the key was recorded:\n%s", stderr)
+// `vm ssh-key add` is gone: the platform installs keys only on first boot, so
+// the command recorded a key that never reached the machine and said it had
+// worked. It must now refuse — with the reason and what to do instead — and
+// must not send anything, whatever arguments and flags the old form took.
+func TestVMSshKeyAdd_IsRefusedAndSendsNothing(t *testing.T) {
+	for _, args := range [][]string{
+		{"vm", "ssh-key", "add", "web", "ssh-ed25519 AAAA..."},
+		{"vm", "ssh-key", "add", "web", "ssh-ed25519 AAAA...", "--label", "laptop"},
+		{"vm", "ssh-key", "add", "web", "ssh-ed25519 AAAA...", "-o", "json"},
+		{"vm", "ssh-key", "add", "web", "/no/such/key.pub"},
+		{"vm", "ssh-key", "add"},
+	} {
+		hits := countingPlatform(t)
+		out, err := run(t, args...)
+		if err == nil || ExitCode(err) != ExitUsage {
+			t.Fatalf("%v: want a usage error, got %v", args[3:], err)
+		}
+		for _, want := range []string{"not supported", "first boot", "cloud vm create", "--ssh-key", "authorized_keys"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%v: the refusal should mention %q:\n%v", args[3:], want, err)
+			}
+		}
+		if hits.Load() != 0 {
+			t.Errorf("%v: %d request(s) reached the platform; none may", args[3:], hits.Load())
+		}
+		if out != "" {
+			t.Errorf("%v: nothing should be printed as a result: %q", args[3:], out)
+		}
 	}
 }
 
-func TestVMSshKeyAdd_JSONCarriesTheNotice(t *testing.T) {
+// The command is not offered any more: not in the group's help, and not in
+// its examples.
+func TestVMSshKey_HelpDoesNotOfferAdd(t *testing.T) {
 	vmSetup(t, "owner-token")
-	out, err := run(t, "vm", "ssh-key", "add", "web", "ssh-ed25519 AAAA...", "-o", "json")
+	help, err := run(t, "vm", "ssh-key", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var keys []map[string]any
-	if err := json.Unmarshal([]byte(out), &keys); err != nil {
-		t.Fatalf("not JSON: %v\n%s", err, out)
+	if strings.Contains(help, "ssh-key add") || strings.Contains(help, "\n  add ") {
+		t.Errorf("help still offers ssh-key add:\n%s", help)
 	}
-	if len(keys) != 1 || keys[0]["notice"] != vmSSHKeyNotice {
-		t.Errorf("JSON should carry the notice: %s", out)
+	for _, want := range []string{"list <vm>", "remove <vm> <key-id>", "cloud vm create --ssh-key"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("help should still show %q:\n%s", want, help)
+		}
+	}
+}
+
+// The key still goes in where the platform can install it: at creation.
+func TestVMCreate_SendsTheSSHKey(t *testing.T) {
+	var sent map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/orgs/acme/vms" {
+			_ = json.NewDecoder(r.Body).Decode(&sent)
+			w.WriteHeader(http.StatusCreated)
+		}
+		_, _ = w.Write([]byte(vmJSON))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("CLOUD_CONFIG_DIR", t.TempDir())
+	t.Setenv("CLOUD_API_URL", srv.URL+"/api/v1")
+	t.Setenv("CLOUD_ORG", "acme")
+	t.Setenv("CLOUD_REGION", "zm-lsk-1")
+	t.Setenv("CLOUD_TOKEN", "owner-token")
+
+	const key = "ecdsa-sha2-nistp256 AAAAE2VjZHNh me@laptop"
+	if _, err := run(t, "vm", "create", "web", "--image", "ubuntu-24-04", "--ssh-key", key); err != nil {
+		t.Fatal(err)
+	}
+	if sent["sshPublicKey"] != key {
+		t.Errorf("sshPublicKey sent = %#v, want the key", sent["sshPublicKey"])
 	}
 }
 

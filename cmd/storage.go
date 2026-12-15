@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -277,7 +276,10 @@ func confirmAction(cmd *cobra.Command, yes bool, action, name string) error {
 		return &UsageError{fmt.Errorf("refusing to %s without confirmation; pass --yes in scripts", action)}
 	}
 	fmt.Fprintf(cmd.ErrOrStderr(), "This will %s. Type %q to confirm: ", action, name)
-	line, _ := bufio.NewReader(in).ReadString('\n')
+	line, err := readLine(cmd.Context(), in)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(line) != name {
 		return &UsageError{errors.New("that did not match; nothing was changed")}
 	}
@@ -901,6 +903,15 @@ func downloadObject(cmd *cobra.Command, b *bucket, u s3pkg.URI, dst string) erro
 }
 
 func copyRemoteToRemote(cmd *cobra.Command, src, dst string) error {
+	// One object at a time between two remote locations. --recursive used to
+	// be accepted and ignored here, which then failed on a key that did not
+	// exist; saying so is better than a "not found" for a prefix that is there.
+	if cpRecursive {
+		return &UsageError{errors.New("--recursive is not supported between two s3:// locations; copy one object at a time, or sync through a local directory")}
+	}
+	if u, err := s3pkg.ParseURI(src); err == nil && u.IsPrefix() {
+		return &UsageError{fmt.Errorf("%s names a bucket or prefix; a copy between two s3:// locations takes one object", src)}
+	}
 	sb, su, err := parseRemote(cmd.Context(), src)
 	if err != nil {
 		return err
@@ -950,25 +961,53 @@ func copyBetween(cmd *cobra.Command, sb *bucket, su s3pkg.URI, db *bucket, du s3
 		return nil
 	}
 	// Different buckets, each with its own credential: stream through.
-	pr, pw := io.Pipe()
-	errc := make(chan error, 1)
-	go func() {
-		_, err := sb.Client.Get(cmd.Context(), su, pw)
-		_ = pw.Close()
-		errc <- err
-	}()
-	putErr := db.Client.Put(cmd.Context(), s3pkg.URI{Bucket: db.Physical, Key: key}, pr, s3pkg.ContentType(su.Key))
-	getErr := <-errc
-	if getErr != nil {
-		return storageErr(getErr)
-	}
-	if putErr != nil {
-		return storageErr(putErr)
+	if err := streamBetween(
+		func(w io.Writer) error {
+			_, err := sb.Client.Get(cmd.Context(), su, w)
+			return err
+		},
+		func(r io.Reader) error {
+			return db.Client.Put(cmd.Context(), s3pkg.URI{Bucket: db.Physical, Key: key}, r, s3pkg.ContentType(su.Key))
+		},
+	); err != nil {
+		return storageErr(err)
 	}
 	if !flagQuiet {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Copied s3://%s/%s → s3://%s/%s\n", sb.Ref, su.Key, db.Ref, key)
 	}
 	return nil
+}
+
+// streamBetween pipes what get writes into put, and makes each side's failure
+// the other's.
+//
+// Both halves matter. If the download fails part-way and the pipe is merely
+// closed, the upload sees a clean end of stream and stores a truncated object
+// as though it were whole — so the writer is closed with the error, and the
+// upload fails with it. If the upload fails before reading everything, nobody
+// is left reading the pipe and the download would block on its next write for
+// ever — so the reader is closed with the error, which unblocks it.
+//
+// The download's error is reported in preference: when both fail, the upload
+// usually failed because the download did.
+func streamBetween(get func(io.Writer) error, put func(io.Reader) error) error {
+	pr, pw := io.Pipe()
+	errc := make(chan error, 1)
+	go func() {
+		err := get(pw)
+		_ = pw.CloseWithError(err) // a nil error closes with io.EOF
+		errc <- err
+	}()
+	putErr := put(pr)
+	if putErr != nil {
+		_ = pr.CloseWithError(putErr)
+	} else {
+		_ = pr.Close()
+	}
+	if getErr := <-errc; getErr != nil && !errors.Is(getErr, putErr) {
+		return getErr
+	}
+	return putErr
 }
 
 var storageSyncCmd = &cobra.Command{
@@ -981,13 +1020,16 @@ One case cannot be checked: an object stored in several parts has an ETag that
 hashes its parts rather than its contents, so a same-size file is left alone
 and --dry-run says so. Sizes still catch every change that alters length.
 
---delete removes objects at the destination with no counterpart at the source,
-and only ever under the destination prefix. Uploads finish before any deletion,
-so an interrupted sync never leaves the destination short. Whenever a sync
-would delete anything it lists a sample and asks you to type the bucket name;
---yes skips that in scripts. A source directory with no files at all is
-refused under --delete — that is almost always a wrong path, and it would
-empty the destination — unless --allow-empty-source says it is meant.
+--delete removes what is at the destination with no counterpart at the source,
+in either direction: objects under the destination prefix when uploading,
+files under the destination directory when downloading — never anything
+outside it, and never a directory or a symlink. Transfers finish before any
+deletion, so an interrupted sync never leaves the destination short. Whenever
+a sync would delete anything it lists a sample and asks you to confirm — by
+typing the bucket name for objects, or the number of files for local files;
+--yes skips that in scripts. A source with nothing in it at all is refused
+under --delete — that is almost always a wrong path, and it would empty the
+destination — unless --allow-empty-source says it is meant.
 
 A remote location is a directory: s3://pics/site means site/…, never
 site.html.`,
@@ -1033,6 +1075,12 @@ site.html.`,
 			if err != nil {
 				return storageErr(err)
 			}
+			// The mirror image of the empty-directory check above: a prefix
+			// with nothing under it is almost always a typo, and --delete
+			// would then remove every file in the local directory.
+			if syncDelete && len(remote) == 0 && !syncAllowEmpty && !syncDryRun {
+				return &UsageError{fmt.Errorf("nothing is stored under %s, so --delete would remove every file in %s; check the location, or pass --allow-empty-source if emptying it is the intent", src, dst)}
+			}
 			plan, err := s3pkg.PlanDownload(remote, dst, u.Key, opts)
 			if err != nil {
 				return err
@@ -1073,12 +1121,24 @@ func runPlan(cmd *cobra.Command, b *bucket, plan []s3pkg.Action, upload bool) er
 				keys = append(keys, a.Key)
 			}
 		}
+		// What is about to go, and so what the person must type, depends on
+		// the direction: objects in a bucket for an upload, files on this
+		// machine for a download. Saying "bucket" for the second would name
+		// the one place nothing is being deleted from.
+		what := fmt.Sprintf("%d object(s) in %s", removes, b.Ref)
+		action := fmt.Sprintf("permanently delete %d object(s) from bucket %q", removes, b.Ref)
+		answer := b.Ref
+		if !upload {
+			dir := localRemovalDir(plan)
+			what = fmt.Sprintf("%d local file(s) under %s", removes, dir)
+			action = fmt.Sprintf("permanently delete %d local file(s) under %s", removes, dir)
+			answer = strconv.Itoa(removes)
+		}
 		if !syncYes {
-			fmt.Fprintf(errOut, "%d object(s) in %s are not at the source and will be deleted:\n", removes, b.Ref)
+			fmt.Fprintf(errOut, "%s are not at the source and will be deleted:\n", what)
 			sampleKeys(errOut, keys, 5)
 		}
-		if err := confirmAction(cmd, syncYes,
-			fmt.Sprintf("permanently delete %d object(s) from bucket %q", removes, b.Ref), b.Ref); err != nil {
+		if err := confirmAction(cmd, syncYes, action, answer); err != nil {
 			return err
 		}
 	}
@@ -1113,6 +1173,16 @@ func runPlan(cmd *cobra.Command, b *bucket, plan []s3pkg.Action, upload bool) er
 		return fmt.Errorf("%d object(s) were not downloaded because their keys would write outside the target directory", unsafe)
 	}
 	return nil
+}
+
+// localRemovalDir is the directory a download plan removes files from.
+func localRemovalDir(plan []s3pkg.Action) string {
+	for _, a := range plan {
+		if a.Kind == s3pkg.Remove && a.Root != "" {
+			return a.Root
+		}
+	}
+	return "the destination"
 }
 
 var storageMvCmd = &cobra.Command{
@@ -1362,10 +1432,10 @@ func init() {
 
 	storageCpCmd.Flags().BoolVarP(&cpRecursive, "recursive", "r", false, "copy a directory or prefix")
 
-	storageSyncCmd.Flags().BoolVar(&syncDelete, "delete", false, "remove destination objects that are not at the source")
+	storageSyncCmd.Flags().BoolVar(&syncDelete, "delete", false, "remove what is at the destination but not at the source (objects, or local files when downloading)")
 	storageSyncCmd.Flags().BoolVar(&syncDryRun, "dry-run", false, "print what would move, change nothing")
-	storageSyncCmd.Flags().BoolVarP(&syncYes, "yes", "y", false, "skip the confirmation before --delete removes objects (scripts)")
-	storageSyncCmd.Flags().BoolVar(&syncAllowEmpty, "allow-empty-source", false, "let --delete run when the source directory has no files, emptying the destination")
+	storageSyncCmd.Flags().BoolVarP(&syncYes, "yes", "y", false, "skip the confirmation before --delete removes anything (scripts)")
+	storageSyncCmd.Flags().BoolVar(&syncAllowEmpty, "allow-empty-source", false, "let --delete run when the source has nothing in it, emptying the destination")
 
 	storageRmCmd.Flags().BoolVarP(&rmRecursive, "recursive", "r", false, "delete everything under a prefix")
 	storageRmCmd.Flags().BoolVarP(&rmYes, "yes", "y", false, "skip the confirmation (scripts)")

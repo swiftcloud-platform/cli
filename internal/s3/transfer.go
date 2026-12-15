@@ -67,7 +67,9 @@ func (k ActionKind) String() string {
 // Action is one file's worth of work.
 type Action struct {
 	Kind ActionKind
-	// Key is the object key the action concerns, relative to the bucket.
+	// Key is the object key the action concerns, relative to the bucket. For
+	// a Remove planned by a download it is the local file's path beneath the
+	// target directory instead, with forward slashes: there is no object.
 	Key string
 	// LocalPath is the file on this machine, for an upload or a download.
 	LocalPath string
@@ -242,9 +244,17 @@ func PlanUpload(files []LocalFile, remote []Object, prefix string, opts SyncOpti
 // the whole plan — one hostile or mistaken key must not stop every other file
 // from downloading — but becomes a Skip with Unsafe set, which the caller
 // reports.
+//
+// With opts.Delete, every regular file under dir that no object in the plan
+// maps onto becomes a Remove, carrying Root and Rel so RunDownload deletes it
+// through the same os.Root the downloads are written through. Symlinks and
+// directories are never removed (see WalkDir).
 func PlanDownload(remote []Object, dir, prefix string, opts SyncOptions) ([]Action, error) {
 	prefix = DirPrefix(prefix)
 	var actions []Action
+	// wanted is every local path, relative to dir with forward slashes, that
+	// an object at the source maps onto.
+	wanted := map[string]bool{}
 	for _, o := range remote {
 		if !strings.HasPrefix(o.Key, prefix) {
 			continue
@@ -260,6 +270,7 @@ func PlanDownload(remote []Object, dir, prefix string, opts SyncOptions) ([]Acti
 				Reason: "refused: the key would write outside " + dir})
 			continue
 		}
+		wanted[rel] = true
 		local := filepath.FromSlash(rel)
 		info, err := os.Stat(path)
 		switch {
@@ -289,8 +300,36 @@ func PlanDownload(remote []Object, dir, prefix string, opts SyncOptions) ([]Acti
 		}
 		actions = append(actions, Action{Kind: Skip, Key: o.Key, LocalPath: path, Size: o.Size, Reason: "identical"})
 	}
+	if opts.Delete {
+		removals, err := localRemovals(dir, wanted)
+		if err != nil {
+			return nil, err
+		}
+		actions = append(actions, removals...)
+	}
 	sort.SliceStable(actions, func(i, j int) bool { return actions[i].Key < actions[j].Key })
 	return actions, nil
+}
+
+// localRemovals plans the deletion of every regular file under dir that is not
+// in wanted. A directory that does not exist yet has nothing to remove.
+func localRemovals(dir string, wanted map[string]bool) ([]Action, error) {
+	files, err := WalkDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []Action
+	for _, f := range files {
+		if wanted[f.Rel] {
+			continue
+		}
+		out = append(out, Action{Kind: Remove, Key: f.Rel, LocalPath: f.Path, Root: dir,
+			Rel: filepath.FromSlash(f.Rel), Size: f.Size, Reason: "not at the source"})
+	}
+	return out, nil
 }
 
 // DirPrefix returns a key prefix as a directory: unchanged when empty or
@@ -386,15 +425,30 @@ func (c *Client) RunUpload(ctx context.Context, bucket string, actions []Action,
 // themselves on the command line.
 func (c *Client) RunDownload(ctx context.Context, bucket string, actions []Action, p Progress) error {
 	var files, bytes int64
+	var removals []Action
 	roots := map[string]*os.Root{}
 	defer func() {
 		for _, r := range roots {
 			_ = r.Close()
 		}
 	}()
+	rootFor := func(dir string) (*os.Root, error) {
+		if root, ok := roots[dir]; ok {
+			return root, nil
+		}
+		root, err := openDownloadRoot(dir)
+		if err != nil {
+			return nil, err
+		}
+		roots[dir] = root
+		return root, nil
+	}
 	for _, a := range actions {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if a.Kind == Remove && a.Root != "" {
+			removals = append(removals, a)
 		}
 		if a.Kind != Transfer {
 			continue
@@ -402,12 +456,9 @@ func (c *Client) RunDownload(ctx context.Context, bucket string, actions []Actio
 		var n int64
 		var err error
 		if a.Root != "" {
-			root, ok := roots[a.Root]
-			if !ok {
-				if root, err = openDownloadRoot(a.Root); err != nil {
-					return err
-				}
-				roots[a.Root] = root
+			root, rerr := rootFor(a.Root)
+			if rerr != nil {
+				return rerr
 			}
 			n, err = c.downloadInRoot(ctx, bucket, root, a)
 		} else {
@@ -422,8 +473,37 @@ func (c *Client) RunDownload(ctx context.Context, bucket string, actions []Actio
 			p(a, files, bytes)
 		}
 	}
+	// Removals go last, as they do for an upload: a sync that deleted first
+	// would leave the directory short if a download then failed. Each goes
+	// through the os.Root, so nothing outside the target can be removed. Every
+	// one is attempted; the first failure is reported.
+	var firstErr error
+	for _, a := range removals {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		root, err := rootFor(a.Root)
+		if err == nil {
+			err = root.Remove(a.Rel)
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) && firstErr == nil {
+			firstErr = fmt.Errorf("removing %s: %w", a.LocalPath, err)
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	if len(removals) > 0 && p != nil {
+		p(Action{Kind: Remove, Reason: fmt.Sprintf("%d removed", len(removals))}, files, bytes)
+	}
 	return nil
 }
+
+// downloadMode is the mode a downloaded file is created with, before the
+// umask: what cp(1) or `aws s3 cp` would give it. The temporary file used to
+// be created 0600 and renamed into place, which left every download readable
+// by its owner alone — in directories made 0755 so that they could be served.
+const downloadMode = 0o644
 
 // openDownloadRoot creates the target directory if needed and opens it as a
 // root that no write may leave.
@@ -474,7 +554,7 @@ func createTempIn(root *os.Root, dir string) (string, *os.File, error) {
 			return "", nil, err
 		}
 		name := filepath.Join(dir, ".cloud-"+hex.EncodeToString(b[:]))
-		f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, downloadMode)
 		if err == nil {
 			return name, f, nil
 		}
@@ -485,13 +565,35 @@ func createTempIn(root *os.Root, dir string) (string, *os.File, error) {
 	return "", nil, errors.New("could not create a temporary file in the download directory")
 }
 
+// createTemp is createTempIn for a plain directory. os.CreateTemp would do,
+// except that it always creates 0600.
+func createTemp(dir string) (*os.File, error) {
+	for range 10 {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return nil, err
+		}
+		name := filepath.Join(dir, ".cloud-"+hex.EncodeToString(b[:]))
+		// #nosec G302 G304 -- a download the user asked for, in the directory
+		// they named; see downloadMode.
+		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, downloadMode)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+	}
+	return nil, errors.New("could not create a temporary file in the download directory")
+}
+
 // downloadToPath writes one object to a path the user named.
 func (c *Client) downloadToPath(ctx context.Context, bucket string, a Action) (int64, error) {
 	// #nosec G301 -- see openDownloadRoot.
 	if err := os.MkdirAll(filepath.Dir(a.LocalPath), 0o755); err != nil {
 		return 0, err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(a.LocalPath), ".cloud-*")
+	tmp, err := createTemp(filepath.Dir(a.LocalPath))
 	if err != nil {
 		return 0, err
 	}

@@ -3,10 +3,13 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -192,10 +195,24 @@ func validateResourceArgs(cmd *cobra.Command, args []string) error {
 }
 
 // Execute runs the CLI.
+//
+// The command's context is cancelled by Ctrl-C or SIGTERM. Without that the
+// signal killed the process where it stood, so nothing that cleans up after
+// itself got the chance: a multipart upload was left as orphaned parts on the
+// storage layer, and half-written temporary files stayed beside a download or
+// the binary being updated. With it, each of those returns through its own
+// error path. A second signal kills the process outright, for the case where
+// something is not listening to the context.
 func Execute() error {
 	rootCmd.Version = version.Long()
 	rejectUnknownSubcommands(rootCmd)
-	return rootCmd.Execute()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		stop() // restore the default: the next signal is not ours to catch
+	}()
+	return rootCmd.ExecuteContext(ctx)
 }
 
 // rejectUnknownSubcommands makes `cloud db logs` an error rather than a help
@@ -238,10 +255,16 @@ const (
 	ExitAuth    = 3 // not signed in, or token expired/revoked
 	ExitDenied  = 4 // signed in, but the role does not allow this
 	ExitMissing = 5 // the resource does not exist (or is another tenant's)
+	// ExitInterrupted is what a shell reports for a process ended by SIGINT
+	// (128 + 2), used when Ctrl-C cancelled the command.
+	ExitInterrupted = 130
 )
 
 // ExitCode maps an error to the process exit status.
 func ExitCode(err error) int {
+	if errors.Is(err, context.Canceled) {
+		return ExitInterrupted
+	}
 	var u *UsageError
 	if errors.As(err, &u) {
 		return ExitUsage

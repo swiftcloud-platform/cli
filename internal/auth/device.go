@@ -48,6 +48,10 @@ const (
 	MaxExpiry = 30 * time.Minute
 	// MaxInterval caps the poll interval, including after slow_down.
 	MaxInterval = 60 * time.Second
+	// MaxPollFailures is how many polls in a row may fail to get an answer —
+	// a dropped connection, a 5xx from a proxy — before the login gives up.
+	// One such blip used to end it, minutes into waiting for an approval.
+	MaxPollFailures = 5
 )
 
 // BaseFromAPI maps https://host/api/v1 → https://host/api/auth.
@@ -118,12 +122,21 @@ func (d *DeviceFlow) http() *http.Client {
 // redirect would replay the device code (or a session token) elsewhere.
 func noRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
-func (d *DeviceFlow) sleep(dur time.Duration) {
+// sleep waits dur between polls, or until ctx is cancelled — so Ctrl-C ends a
+// login at once rather than after up to a minute of sleeping.
+func (d *DeviceFlow) sleep(ctx context.Context, dur time.Duration) error {
 	if d.Sleep != nil {
 		d.Sleep(dur)
-		return
+		return ctx.Err()
 	}
-	time.Sleep(dur)
+	t := time.NewTimer(dur)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func (d *DeviceFlow) post(ctx context.Context, path, bearer string, body any) (int, []byte, error) {
@@ -264,6 +277,18 @@ func (d *DeviceFlow) Poll(ctx context.Context, dc *DeviceCode) (*Token, error) {
 		interval = MaxInterval
 	}
 	deadline := time.Now().Add(dc.Expiry())
+	// failures counts polls in a row that got no usable answer. The person is
+	// in a browser approving this; a network blip here must not throw that
+	// away, but a platform that never answers must not be polled until the
+	// code expires either.
+	failures := 0
+	retry := func(cause error) error {
+		failures++
+		if failures >= MaxPollFailures {
+			return cause
+		}
+		return d.sleep(ctx, interval)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -277,8 +302,28 @@ func (d *DeviceFlow) Poll(ctx context.Context, dc *DeviceCode) (*Token, error) {
 			"client_id":   ClientID,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("could not reach %s: %w", d.AuthBase, err)
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+			err = fmt.Errorf("could not reach %s: %w", d.AuthBase, err)
+			// A status alongside the error is a redirect, which is refused,
+			// not retried: it will not get better.
+			if status != 0 {
+				return nil, err
+			}
+			if rerr := retry(err); rerr != nil {
+				return nil, rerr
+			}
+			continue
 		}
+		if status >= 500 {
+			// The platform, or something in front of it, is having a moment.
+			if rerr := retry(fmt.Errorf("login failed (HTTP %d): %s", status, oneLine(data))); rerr != nil {
+				return nil, rerr
+			}
+			continue
+		}
+		failures = 0
 		if status == http.StatusOK {
 			var t Token
 			if err := json.Unmarshal(data, &t); err != nil || t.AccessToken == "" {
@@ -305,7 +350,9 @@ func (d *DeviceFlow) Poll(ctx context.Context, dc *DeviceCode) (*Token, error) {
 		default:
 			return nil, fmt.Errorf("login failed (HTTP %d): %s", status, oneLine(data))
 		}
-		d.sleep(interval)
+		if err := d.sleep(ctx, interval); err != nil {
+			return nil, err
+		}
 	}
 }
 

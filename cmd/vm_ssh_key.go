@@ -1,12 +1,11 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
 
-	"cloud/internal/api"
-	"cloud/internal/output"
 	"cloud/internal/termsafe"
 )
 
@@ -15,15 +14,15 @@ import (
 var vmSSHKeyCmd = &cobra.Command{
 	Use:   "ssh-key",
 	Short: "SSH keys on a VM",
-	Long: `Manage the SSH public keys recorded on a VM.
+	Long: `List and remove the SSH public keys recorded on a VM.
 
-Keys are installed only on a machine's first boot: those given to "cloud vm
-create --ssh-key", or recorded before the machine first started. A key added
-to a machine that is already set up is recorded but NOT installed — add it to
-~/.ssh/authorized_keys on the machine yourself. Removing a key likewise only
-removes it from the record, not from the machine.`,
+A key is given when the VM is created, with "cloud vm create --ssh-key", and
+installed on the machine's first boot. A key cannot be added from here
+afterwards: the platform has no way to install one on a machine that is
+already set up, so add it to ~/.ssh/authorized_keys on the machine yourself.
+
+Removing a key removes it from the record only, not from the machine.`,
 	Example: `  cloud vm ssh-key list web
-  cloud vm ssh-key add web ~/.ssh/id_ed25519.pub --label laptop
   cloud vm ssh-key remove web key_abc123`,
 }
 
@@ -57,59 +56,30 @@ var vmSSHKeyListCmd = &cobra.Command{
 	},
 }
 
-var vmSSHKeyAddCmd = &cobra.Command{
-	Use:   "add <vm> <path-or-key>",
-	Short: "Record an SSH key on a VM",
-	Long: `Record an SSH public key on a VM. The argument is either a path to a
-public key file (e.g. ~/.ssh/id_ed25519.pub) or a literal public key string
-starting with ssh-, quoted so it is one argument.
+// errSSHKeyAddRemoved is what `vm ssh-key add` now answers.
+const errSSHKeyAddRemoved = "adding an SSH key to a VM that already exists is not supported: " +
+	"the platform installs keys only on a machine's first boot, so a key added later was recorded but never reached the machine. " +
+	"Give the key when creating the VM (`cloud vm create <name> --image <ref> --ssh-key <path-or-key>`), " +
+	"or add it to ~/.ssh/authorized_keys on the machine yourself — with `ssh-copy-id`, or through `cloud vm console <name>`"
 
-Keys are installed only on a machine's first boot. On a machine that is
-already set up the key is recorded but NOT installed: add it to
-~/.ssh/authorized_keys on the machine yourself. The platform's note about
-what it did with the key is printed after it is added.`,
-	Example: `  cloud vm ssh-key add web ~/.ssh/id_ed25519.pub
-  cloud vm ssh-key add web ~/.ssh/id_ed25519.pub --label laptop
-  cloud vm ssh-key add web "ssh-ed25519 AAAA... me@laptop"`,
-	// The second argument is a file path or a key, not a resource name.
-	Annotations: map[string]string{annotationArgs: argsFirst},
-	Args:        cobra.ExactArgs(2),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		org, err := requireOrg()
-		if err != nil {
-			return err
-		}
-		key, err := readSSHKey(args[1])
-		if err != nil {
-			return err
-		}
-		body := api.VmSshKeyCreate{PublicKey: key}
-		if vmSSHKeyLabel != "" {
-			body.Label = &vmSSHKeyLabel
-		}
-		c, _, err := apiClient()
-		if err != nil {
-			return err
-		}
-		res, err := c.PostOrgsOrgVmsVmSshKeysWithResponse(cmd.Context(), org, args[0], body)
-		if err != nil {
-			return reachErr(err)
-		}
-		if err := apiErr(res.StatusCode(), res.Body); err != nil {
-			return err
-		}
-		k, err := decoded(res.JSON201)
-		if err != nil {
-			return err
-		}
-		if !flagQuiet && printer.Format == output.Table {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Recorded key %s (%s)\n", termsafe.String(k.Id), termsafe.String(k.Fingerprint))
-			if k.Notice != nil && *k.Notice != "" {
-				fmt.Fprintln(cmd.ErrOrStderr(), termsafe.Lines(*k.Notice))
-			}
-			return nil
-		}
-		return printer.Print(vmSSHKeyRows{*k})
+// vmSSHKeyAddCmd used to record a key on an existing VM. The platform installs
+// keys only on first boot, so the command reported success for a key that
+// never reached the machine — it looked like access had been granted when it
+// had not. The command is gone until the platform can install a key on a
+// running machine.
+//
+// What is left is a hidden stub, so someone with the old command in their
+// fingers or in a script gets the reason and the alternatives rather than
+// "unknown command". It takes whatever arguments and flags the old one did
+// and sends nothing.
+var vmSSHKeyAddCmd = &cobra.Command{
+	Use:                "add",
+	Hidden:             true,
+	Annotations:        map[string]string{annotationArgs: argsNone},
+	Args:               cobra.ArbitraryArgs,
+	FParseErrWhitelist: cobra.FParseErrWhitelist{UnknownFlags: true},
+	RunE: func(*cobra.Command, []string) error {
+		return &UsageError{errors.New(errSSHKeyAddRemoved)}
 	},
 }
 
@@ -149,6 +119,5 @@ remove it on the machine.`,
 }
 
 func init() {
-	vmSSHKeyAddCmd.Flags().StringVar(&vmSSHKeyLabel, "label", "", "human-readable label for this key")
 	_ = vmSSHKeyCmd // registered in vm.go init()
 }

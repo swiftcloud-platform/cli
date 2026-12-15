@@ -24,7 +24,14 @@ var (
 func main() {
 	buildinfo.Set(version, commit, date)
 	if err := cmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(cmd.ExitCode(err))
+		code := cmd.ExitCode(err)
+		if code == cmd.ExitInterrupted {
+			// Ctrl-C is not a failure to explain; "context canceled" would
+			// only be noise after it.
+			fmt.Fprintln(os.Stderr, "interrupted")
+		} else {
+			fmt.Fprintln(os.Stderr, "error:", err)
+		}
+		os.Exit(code)
 	}
 }

@@ -48,7 +48,6 @@ func TestResourceArgs_DotSegmentsNeverReachThePlatform(t *testing.T) {
 	for _, args := range [][]string{
 		{"vm", "ssh-key", "remove", "web", "..", "--yes"},
 		{"vm", "ssh-key", "remove", "web", ".", "--yes"},
-		{"vm", "ssh-key", "add", "..", "ssh-ed25519 AAAA"},
 		{"app", "domain", "remove", "demo", "..", "--yes"},
 		{"app", "get", "."},
 		{"app", "delete", "..", "--yes"},
@@ -87,7 +86,6 @@ func TestResourceArgs_NonNamesAreNotChecked(t *testing.T) {
 		{"storage", "cp", ".", "s3://pics/"},
 		{"storage", "sync", ".", "s3://pics/site"},
 		{"app", "env", "set", "web", "DOTS=.."},
-		{"vm", "ssh-key", "add", "web", "."},
 	} {
 		_, err := run(t, args...)
 		if err != nil && strings.Contains(err.Error(), "is not a valid name") {
@@ -372,6 +370,7 @@ func TestLogout_WorksForARetiredHost(t *testing.T) {
 
 func TestOrgUse_WarnsWhenCLOUD_ORGOverridesTheDefault(t *testing.T) {
 	setup(t, "owner-token")
+	pinAPIContext(t, "default")
 	t.Setenv("CLOUD_ORG", "acme")
 	_, errOut, err := runWithStderr(t, "org", "use", "beta")
 	if err != nil {
@@ -383,15 +382,39 @@ func TestOrgUse_WarnsWhenCLOUD_ORGOverridesTheDefault(t *testing.T) {
 }
 
 // An API URL from the environment is an override for this run, not a choice
-// to save: persisting it would send every later command to that host.
+// to save: persisting it would send every later command to that host. And the
+// organisation is not saved without it either — it used to be, which left an
+// organisation from one API as the default for another.
 func TestSaveDefaultOrg_DoesNotPersistAnEnvAPIURL(t *testing.T) {
 	setup(t, "owner-token") // CLOUD_API_URL is the fake
+	_, err := run(t, "org", "use", "beta")
+	if err == nil || ExitCode(err) != ExitUsage {
+		t.Fatalf("want a usage error explaining why nothing was saved, got %v", err)
+	}
+	for _, want := range []string{"CLOUD_API_URL", "cloud context set", config.DefaultAPIURL} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal should mention %q:\n%v", want, err)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(os.Getenv("CLOUD_CONFIG_DIR"), "config.yaml")); !os.IsNotExist(statErr) {
+		t.Errorf("nothing should have been written (stat: %v)", statErr)
+	}
+}
+
+// With a context that does point at the API in use, the same command saves.
+func TestSaveDefaultOrg_SavesIntoAContextForThatAPI(t *testing.T) {
+	setup(t, "owner-token")
+	pinAPIContext(t, "staging")
+	t.Setenv("CLOUD_ORG", "")
 	if _, err := run(t, "org", "use", "beta"); err != nil {
 		t.Fatal(err)
 	}
 	f, _ := config.Load(filepath.Join(os.Getenv("CLOUD_CONFIG_DIR"), "config.yaml"))
-	if got := f.Contexts["default"]; got.Org != "beta" || got.APIURL != "" {
-		t.Errorf("context = %+v; want org beta and no API URL", got)
+	if got := f.Contexts["staging"]; got.Org != "beta" || got.APIURL == "" {
+		t.Errorf("context = %+v; want org beta beside its API URL", got)
+	}
+	if _, made := f.Contexts["default"]; made {
+		t.Errorf("no other context should have been created: %+v", f.Contexts)
 	}
 }
 
@@ -409,15 +432,16 @@ func TestSaveDefaultOrg_PersistsAFlagAPIURLOnlyForANewContextAndSaysSo(t *testin
 		t.Errorf("context = %+v\n%s", f.Contexts["default"], errOut)
 	}
 
-	// An existing context's API URL is never rewritten by an override.
+	// An existing context's API URL is never rewritten by an override — and
+	// since that context points at another API, neither is its organisation.
 	f.Contexts["default"] = config.Context{Org: "acme"}
 	_ = config.Save(path, f)
-	if _, err := run(t, "--api-url", apiURL, "org", "use", "beta"); err != nil {
-		t.Fatal(err)
+	if _, err := run(t, "--api-url", apiURL, "org", "use", "beta"); err == nil || ExitCode(err) != ExitUsage {
+		t.Fatalf("an override must not rewrite an existing context, got %v", err)
 	}
 	f, _ = config.Load(path)
-	if f.Contexts["default"].APIURL != "" {
-		t.Errorf("an existing context gained an API URL: %+v", f.Contexts["default"])
+	if got := f.Contexts["default"]; got.APIURL != "" || got.Org != "acme" {
+		t.Errorf("an existing context was rewritten: %+v", got)
 	}
 }
 

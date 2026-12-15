@@ -325,7 +325,7 @@ func TestLive_MultipartUploadRoundTrips(t *testing.T) {
 	prefix := livePrefix(t, c, bucket)
 	key := prefix + "big.bin"
 
-	size := int64(MultipartThreshold + (16 << 20)) // 80 MiB: forces several parts
+	size := int64(5 * PartSize) // 80 MiB: forces several parts
 	if err := c.Put(ctx, URI{Bucket: bucket, Key: key}, io.LimitReader(&repeatingReader{}, size), ""); err != nil {
 		t.Fatalf("multipart put: %v", err)
 	}

@@ -150,11 +150,51 @@ func confirm(cmd *cobra.Command, yes bool, what, name string) error {
 		return &UsageError{fmt.Errorf("refusing to delete %s %q without confirmation; pass --yes in scripts", what, name)}
 	}
 	fmt.Fprintf(cmd.ErrOrStderr(), "This will permanently delete %s %q. Type the name to confirm: ", what, name)
-	line, _ := bufio.NewReader(in).ReadString('\n')
+	line, err := readLine(cmd.Context(), in)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(line) != name {
 		return &UsageError{errors.New("names did not match; nothing was deleted")}
 	}
 	return nil
+}
+
+// readLine reads one line from in, giving up when ctx is cancelled.
+//
+// A read from a terminal cannot be interrupted, and Ctrl-C now cancels the
+// context rather than killing the process — so a prompt that simply blocked
+// on the read would sit there after the first Ctrl-C. The read runs aside and
+// is abandoned on cancellation; the process is about to exit anyway.
+func readLine(ctx context.Context, in io.Reader) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ch := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(in).ReadString('\n')
+		ch <- line
+	}()
+	select {
+	case line := <-ch:
+		return line, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// progressive is the word a power command prints while it works. Appending
+// "ing" to the verb gave "Stoping".
+func progressive(verb string) string {
+	switch verb {
+	case "start":
+		return "Starting"
+	case "stop":
+		return "Stopping"
+	case "restart":
+		return "Restarting"
+	}
+	return strings.ToUpper(verb[:1]) + verb[1:] + "ing"
 }
 
 // healthProbe adapts /health to wait.Health.
@@ -281,11 +321,19 @@ func deref[T any](p *T) T {
 	return *p
 }
 
+// stdinLimit is the most a secret read from stdin may weigh. One more byte is
+// read than this so that something longer is refused rather than cut short:
+// a truncated token fails later, somewhere that does not say why.
+const stdinLimit = 4096
+
 // stdinToken reads a token from stdin for --token-stdin.
 func stdinToken(r io.Reader) (string, error) {
-	data, err := io.ReadAll(io.LimitReader(r, 4096))
+	data, err := io.ReadAll(io.LimitReader(r, stdinLimit+1))
 	if err != nil {
 		return "", err
+	}
+	if len(data) > stdinLimit {
+		return "", &UsageError{fmt.Errorf("the token on stdin is longer than %d bytes", stdinLimit)}
 	}
 	tok := strings.TrimSpace(string(data))
 	if tok == "" {
@@ -295,6 +343,32 @@ func stdinToken(r io.Reader) (string, error) {
 		return "", &UsageError{errors.New("stdin must contain exactly one token")}
 	}
 	return tok, nil
+}
+
+// stdinPassword reads one line from stdin for --registry-password-stdin.
+//
+// It is not stdinToken: a token never contains a space, but a password may,
+// and refusing one as "not exactly one token" was a wrong answer about a
+// valid password. Only the line ending that echo or a file adds is removed;
+// spaces inside and around the value are the user's. More than one line is
+// refused, since nothing says which one was meant.
+func stdinPassword(r io.Reader) (string, error) {
+	const what = "registry password"
+	data, err := io.ReadAll(io.LimitReader(r, stdinLimit+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > stdinLimit {
+		return "", &UsageError{fmt.Errorf("the %s on stdin is longer than %d bytes", what, stdinLimit)}
+	}
+	secret := strings.TrimRight(string(data), "\r\n")
+	if secret == "" {
+		return "", &UsageError{fmt.Errorf("no %s on stdin", what)}
+	}
+	if strings.ContainsAny(secret, "\r\n") {
+		return "", &UsageError{fmt.Errorf("stdin must contain the %s on a single line", what)}
+	}
+	return secret, nil
 }
 
 // decoded returns the 2xx body, or an error when the platform answered

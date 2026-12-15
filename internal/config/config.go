@@ -8,8 +8,8 @@
 // local development can coexist on one machine; the environment overrides
 // exist for CI, where writing a config file is a nuisance.
 //
-// Tokens are never stored in config.yaml. They live in the OS keychain where
-// one exists, else in a 0600 file beside the config (see package auth).
+// Tokens are never stored in config.yaml. They live in 0600 files, one per API
+// host, in a tokens directory beside the config (see package auth).
 package config
 
 import (

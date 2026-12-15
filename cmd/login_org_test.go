@@ -37,6 +37,9 @@ func loginFake(t *testing.T, orgsJSON string) string {
 	t.Setenv("CLOUD_API_URL", srv.URL+"/api/v1")
 	t.Setenv("CLOUD_ORG", "")
 	t.Setenv("CLOUD_TOKEN", "")
+	// The fake is this machine's API by way of a context, as staging or a
+	// local platform would be; see pinAPIContext.
+	pinAPIContext(t, "default")
 	return dir
 }
 

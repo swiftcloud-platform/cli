@@ -595,7 +595,7 @@ func powerCmd(verb, short, long, example string, call func(context.Context, *api
 			if err != nil {
 				return err
 			}
-			return printDatabase(cmd, c, org, db, strings.ToUpper(verb[:1])+verb[1:]+"ing")
+			return printDatabase(cmd, c, org, db, progressive(verb))
 		},
 	}
 }

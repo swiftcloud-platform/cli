@@ -180,7 +180,7 @@ it would land in shell history; --env wins over the file for the same name.`,
 			if createRegServer == "" || createRegUser == "" || !createRegPassStdin {
 				return &UsageError{errors.New("private registry needs --registry-server, --registry-username and --registry-password-stdin together")}
 			}
-			pw, err := stdinToken(cmd.InOrStdin())
+			pw, err := stdinPassword(cmd.InOrStdin())
 			if err != nil {
 				return err
 			}
@@ -257,7 +257,8 @@ var appGetCmd = &cobra.Command{
 		}
 		out := cmd.OutOrStdout()
 		fmt.Fprintf(out, "Name         %s\nStatus       %s\nURL          %s\nImage        %s\nRegion       %s\nPort         %d\nReplicas     %d–%d\nSize         %s\n",
-			a.Name, a.Status, orDash(a.Url), a.Image, orDash(a.Region), a.ContainerPort, a.ReplicasMin, a.ReplicasMax, orDash(a.Size))
+			termsafe.String(a.Name), termsafe.String(a.Status), termsafe.String(orDash(a.Url)), termsafe.String(a.Image),
+			termsafe.String(orDash(a.Region)), a.ContainerPort, a.ReplicasMin, a.ReplicasMax, termsafe.String(orDash(a.Size)))
 		// A status alone is not actionable. The platform sets errorMessage
 		// when it knows why, so print it directly under the status it explains.
 		if a.ErrorMessage != "" {

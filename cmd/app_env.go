@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -346,7 +348,7 @@ configuration rather than secrets and will return them, but people put API
 keys here, so revealing them is opt-in.`,
 	Example: `  cloud app env list notifie
   cloud app env set notifie LOG_LEVEL=debug
-  cloud app env set notifie SENDGRID_KEY --from-stdin SENDGRID_KEY < key.txt
+  cloud app env set notifie --from-stdin SENDGRID_KEY < key.txt
   cloud app env set notifie --env-file .env
   cloud app env unset notifie OLD_FLAG`,
 }
@@ -562,14 +564,15 @@ admin can move an app to a larger size from the app's page in the dashboard.`,
 			}
 			// The API takes null to mean "forget the credentials"; the
 			// generated type spells that as a nil pointer on a set field,
-			// which the encoder omits — so this goes through as a raw patch.
-			return clearRegistry(cmd, org, args[0])
+			// which the encoder omits — so this goes through as a raw patch,
+			// carrying whatever else was asked for in the same command.
+			return clearRegistry(cmd, org, args[0], body)
 		}
 		if updateRegSrv != "" || updateRegUser != "" || updateRegPass {
 			if updateRegSrv == "" || updateRegUser == "" || !updateRegPass {
 				return &UsageError{errors.New("registry credentials need --registry-server, --registry-username and --registry-password-stdin together")}
 			}
-			pass, err := stdinToken(cmd.InOrStdin())
+			pass, err := stdinPassword(cmd.InOrStdin())
 			if err != nil {
 				return err
 			}
@@ -607,16 +610,38 @@ admin can move an app to a larger size from the app's page in the dashboard.`,
 	},
 }
 
+// clearRegistryBody is the PATCH body for --clear-registry: registryAuth as an
+// explicit null, beside the port and description when those were given too.
+//
+// It used to be the fixed string {"registryAuth":null}, so `--port 3000
+// --clear-registry` cleared the registry, dropped the port and reported
+// success. The field names are the generated type's own.
+func clearRegistryBody(other api.PatchOrgsOrgAppsAppJSONRequestBody) ([]byte, error) {
+	patch := map[string]any{"registryAuth": nil}
+	if other.ContainerPort != nil {
+		patch["containerPort"] = *other.ContainerPort
+	}
+	if other.Description != nil {
+		patch["description"] = *other.Description
+	}
+	return json.Marshal(patch)
+}
+
 // clearRegistry sends registryAuth: null, which the generated body type cannot
 // express — an omitted field and a null one are the same nil pointer there,
-// and only the null means "forget these credentials".
-func clearRegistry(cmd *cobra.Command, org, app string) error {
+// and only the null means "forget these credentials". other carries the rest
+// of the update.
+func clearRegistry(cmd *cobra.Command, org, app string, other api.PatchOrgsOrgAppsAppJSONRequestBody) error {
+	payload, err := clearRegistryBody(other)
+	if err != nil {
+		return err
+	}
 	c, _, err := apiClient()
 	if err != nil {
 		return err
 	}
 	res, err := c.PatchOrgsOrgAppsAppWithBodyWithResponse(cmd.Context(), org, app,
-		"application/json", strings.NewReader(`{"registryAuth":null}`))
+		"application/json", bytes.NewReader(payload))
 	if err != nil {
 		return reachErr(err)
 	}

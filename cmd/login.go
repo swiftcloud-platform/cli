@@ -130,17 +130,33 @@ does not disturb your production session — and vice versa.`,
 		if tok.ExpiresIn > 0 {
 			cred.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second)
 		}
-		if err := store.Save(cfg.APIURL, cred); err != nil {
-			return err
-		}
+		// Prove it before saving, as --token-stdin does: a token the API will
+		// not accept must not be left on disk looking like a session.
 		me, err := whoAmI(cmd.Context(), cfg.APIURL, tok.AccessToken)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(w, "Signed in as %s. Session valid until %s.\n", termsafe.String(me.User.Email), cred.ExpiresAt.Local().Format("Mon 2 Jan 15:04"))
+		// The token response may not say when the session ends; /me may.
+		if cred.ExpiresAt.IsZero() && me.Auth.ExpiresAt != nil {
+			cred.ExpiresAt = *me.Auth.ExpiresAt
+		}
+		if err := store.Save(cfg.APIURL, cred); err != nil {
+			return err
+		}
+		fmt.Fprintln(w, signedInLine(me.User.Email, cred.ExpiresAt))
 		adoptDefaultOrg(cmd, me)
 		return nil
 	},
+}
+
+// signedInLine is the sentence a browser login ends on. An expiry is named
+// only when one is known: formatting the zero time printed "Session valid
+// until Mon 1 Jan 00:00", a date in the year 1.
+func signedInLine(email string, expires time.Time) string {
+	if expires.IsZero() {
+		return fmt.Sprintf("Signed in as %s.", termsafe.String(email))
+	}
+	return fmt.Sprintf("Signed in as %s. Session valid until %s.", termsafe.String(email), expires.Local().Format("Mon 2 Jan 15:04"))
 }
 
 // whoAmI calls /me with an explicit token (before it is stored).
@@ -224,6 +240,13 @@ func adoptDefaultOrg(cmd *cobra.Command, me *api.Me) {
 	first := me.Organizations[0]
 	slug := termsafe.String(first.Slug)
 	name, err := saveDefaultOrg(w, first.Slug)
+	var mismatch *orgAPIMismatchError
+	if errors.As(err, &mismatch) {
+		// Not a failure: the sign-in worked, and writing this organisation
+		// into a context that points at another API would be the mistake.
+		fmt.Fprintf(w, "Organisation: %s — not saved as a default. %s\n", slug, mismatch.advice())
+		return
+	}
 	if err != nil {
 		fmt.Fprintf(w, "Organisation: %s. Could not save it as your default (%v) — set it with `cloud org use %s`.\n",
 			slug, err, slug)

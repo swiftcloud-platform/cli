@@ -1,10 +1,12 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -87,6 +89,10 @@ new shells. The argument is the slug from "cloud org list", not the display name
 
 		w := cmd.ErrOrStderr()
 		name, err := saveDefaultOrg(w, slug)
+		var mismatch *orgAPIMismatchError
+		if errors.As(err, &mismatch) {
+			return &UsageError{err}
+		}
 		if err != nil {
 			return err
 		}
@@ -130,6 +136,13 @@ func init() {
 // asked. Only when the context is being created here, and the URL was given
 // as a flag on this very command, is it saved with the organisation (the
 // organisation belongs to that API), and stderr says so.
+//
+// The organisation is not written either when the context it would land in
+// points at a different API from the one in use. An organisation belongs to
+// the API that listed it: saved without its URL, `CLOUD_API_URL=http://localhost…
+// cloud login` left the local platform's organisation as the default for
+// production, and every later command asked production for a slug it had never
+// heard of. That case returns an *orgAPIMismatchError and writes nothing.
 func saveDefaultOrg(w io.Writer, slug string) (string, error) {
 	dir, err := config.Dir(os.Getenv)
 	if err != nil {
@@ -150,10 +163,52 @@ func saveDefaultOrg(w io.Writer, slug string) (string, error) {
 	}
 	ctx, existed := file.Contexts[name]
 	ctx.Org = slug
-	if !existed && ctx.APIURL == "" && cfg.Source["api_url"] == "flag" && cfg.APIURL != config.DefaultAPIURL {
+	// Where this context sends commands when nothing overrides it.
+	target := ctx.APIURL
+	if target == "" {
+		target = config.DefaultAPIURL
+	}
+	if !sameAPIURL(cfg.APIURL, target) {
+		if existed || cfg.Source["api_url"] != "flag" {
+			return name, &orgAPIMismatchError{Org: slug, Context: name, InUse: cfg.APIURL,
+				Source: cfg.Source["api_url"], ContextAPI: target}
+		}
 		ctx.APIURL = cfg.APIURL
 		fmt.Fprintf(w, "Saved API URL %s in new context %q along with the organisation.\n", cfg.APIURL, name)
 	}
 	file.Contexts[name] = ctx
 	return name, config.Save(path, file)
+}
+
+// sameAPIURL compares two API URLs the way Resolve leaves them: without a
+// trailing slash.
+func sameAPIURL(a, b string) bool {
+	return strings.TrimRight(a, "/") == strings.TrimRight(b, "/")
+}
+
+// orgAPIMismatchError is saveDefaultOrg declining to write an organisation
+// into a context that points at another API.
+type orgAPIMismatchError struct {
+	Org, Context string
+	// InUse is the API URL this run resolved, and Source where it came from;
+	// ContextAPI is where the context points without that override.
+	InUse, Source, ContextAPI string
+}
+
+func (e *orgAPIMismatchError) Error() string {
+	return fmt.Sprintf("not saving %s as the default organisation. %s", termsafe.String(e.Org), e.advice())
+}
+
+// advice says why, and the two ways to get what was wanted.
+func (e *orgAPIMismatchError) advice() string {
+	how := "the " + e.Source
+	switch e.Source {
+	case "env":
+		how = "CLOUD_API_URL"
+	case "flag":
+		how = "--api-url"
+	}
+	org := termsafe.String(e.Org)
+	return fmt.Sprintf("It belongs to %s (from %s), but context %q points at %s, and saving it there would send that API an organisation it does not have. Keep the two together in a context of their own — `cloud context set <name> --api-url %s --org %s --use` — or pass --org %s (or set CLOUD_ORG) alongside %s.",
+		e.InUse, how, e.Context, e.ContextAPI, e.InUse, org, org, how)
 }

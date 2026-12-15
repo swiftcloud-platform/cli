@@ -179,7 +179,6 @@ cloud vm    stop    <name> [--wait]
 cloud vm    restart <name> [--wait]
 cloud vm    console <name>                    opens dashboard console in browser
 cloud vm    ssh-key list   <name>
-cloud vm    ssh-key add    <name> <path-or-key> [--label <l>]
 cloud vm    ssh-key remove <name> <key-id> [--yes]
 cloud vm    ip get    <name>                   shows public and private IPs
 cloud vm    ip attach <name>                   allocate and attach a public IP

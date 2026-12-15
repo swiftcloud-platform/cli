@@ -308,7 +308,7 @@ func TestUpdate_JSONReportsBothVersions(t *testing.T) {
 	t.Cleanup(func() { updateAPIURL = updateAPI })
 	t.Setenv("CLOUD_CONFIG_DIR", t.TempDir())
 
-	out, err := run(t, "update", "-o", "json")
+	out, err := run(t, "update", "--check", "-o", "json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -753,16 +753,16 @@ func TestUpdate_OutputPointsAtCloudDownloadPage(t *testing.T) {
 		t.Errorf("--check names the release host:\n%s", stderr)
 	}
 
-	out, err := run(t, "update", "-o", "json")
+	out, err := run(t, "update", "--check", "-o", "json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got map[string]string
+	var got map[string]any
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatal(err)
 	}
 	if got["url"] != "https://cloud.co.zm/docs/cli#install" {
-		t.Errorf(`json "url" = %q, want the download page`, got["url"])
+		t.Errorf(`json "url" = %v, want the download page`, got["url"])
 	}
 
 	help, err := run(t, "update", "--help")

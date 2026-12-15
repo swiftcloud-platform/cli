@@ -34,7 +34,6 @@ var (
 	vmCreateDesc      string
 	vmCreateSSHKey    string
 	vmDeleteYes       bool
-	vmSSHKeyLabel     string
 	vmSSHKeyRemoveYes bool
 	vmIPDetachYes     bool
 )
@@ -206,7 +205,9 @@ refers to it; --image is the only required flag.
 The VM is created immediately but starts as "provisioning"; pass --wait to
 block until it is running (or fails).
 
-A key given with --ssh-key is installed on the machine's first boot. Windows
+A key given with --ssh-key is installed on the machine's first boot, and this
+is the only point at which the platform can install one: a key cannot be added
+to the VM from the CLI afterwards, so give it here. Windows
 images do not take one: they are signed in to over Remote Desktop with a
 generated password, shown on the machine's dashboard page.`,
 	Example: `  cloud vm create web --image ubuntu-24-04
@@ -377,7 +378,7 @@ func vmPowerCmd(verb, short, long, example string, call func(context.Context, *a
 			if err != nil {
 				return err
 			}
-			return printVM(cmd, c, org, vm, strings.ToUpper(verb[:1])+verb[1:]+"ing")
+			return printVM(cmd, c, org, vm, progressive(verb))
 		},
 	}
 }
@@ -421,11 +422,34 @@ var vmRestartCmd = vmPowerCmd("restart", "Restart a VM",
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
-// readSSHKey accepts either a file path (reads the public key from it) or a
-// literal public key string (detected by the ssh- prefix).
+// sshKeyTypePrefixes are how the first field of an OpenSSH public key begins:
+// ssh-ed25519 and ssh-rsa, ecdsa-sha2-nistp256 and its siblings, and the
+// hardware-backed sk-ssh-ed25519@openssh.com and sk-ecdsa-sha2-…@openssh.com.
+// Only "ssh-" used to be recognised, so an ECDSA or security-key public key
+// was taken for a file name and failed with "no such file or directory".
+var sshKeyTypePrefixes = []string{"ssh-", "ecdsa-sha2-", "sk-ssh-", "sk-ecdsa-"}
+
+// looksLikeSSHPublicKey reports whether s has the shape of a public key line:
+// a known key type, then the key itself. Requiring the second field is what
+// tells a key from a file that merely happens to be called ssh-keys.pub.
+func looksLikeSSHPublicKey(s string) bool {
+	fields := strings.Fields(s)
+	if len(fields) < 2 {
+		return false
+	}
+	for _, p := range sshKeyTypePrefixes {
+		if strings.HasPrefix(fields[0], p) {
+			return true
+		}
+	}
+	return false
+}
+
+// readSSHKey accepts either a literal public key (a key type, then the key)
+// or the path of a file holding one.
 func readSSHKey(pathOrKey string) (string, error) {
-	if strings.HasPrefix(pathOrKey, "ssh-") {
-		return pathOrKey, nil
+	if looksLikeSSHPublicKey(pathOrKey) {
+		return strings.TrimSpace(pathOrKey), nil
 	}
 	data, err := os.ReadFile(pathOrKey) // #nosec G304 -- path is user-supplied SSH key file
 	if err != nil {
@@ -435,8 +459,8 @@ func readSSHKey(pathOrKey string) (string, error) {
 	if key == "" {
 		return "", &UsageError{fmt.Errorf("SSH key file %s is empty", pathOrKey)}
 	}
-	if !strings.HasPrefix(key, "ssh-") {
-		return "", &UsageError{fmt.Errorf("%s does not contain an SSH public key", pathOrKey)}
+	if !looksLikeSSHPublicKey(key) {
+		return "", &UsageError{fmt.Errorf("%s does not contain an SSH public key (expected a line like \"ssh-ed25519 AAAA… comment\")", pathOrKey)}
 	}
 	return key, nil
 }
